@@ -1358,6 +1358,12 @@ async def job_result(
     _raw_status = data.get("status", "done")
     status = _raw_status if _raw_status in {"done", "failed"} else "done"
     with get_db_ctx() as conn:
+        # Check if job was already finished to prevent double notifications
+        row = conn.execute(
+            "SELECT finished FROM jobs WHERE id=? AND agent_id=?", (job_id, agent_id)
+        ).fetchone()
+        already_finished = bool(row and row["finished"])
+
         conn.execute(
             "UPDATE jobs SET status=?, output=?, finished=datetime('now','localtime') WHERE id=? AND agent_id=?",
             (status, output, job_id, agent_id),
@@ -1383,8 +1389,8 @@ async def job_result(
                     )
             except (json.JSONDecodeError, AttributeError):
                 pass
-    # Notify via Telegram on job completion
-    if agent_row and job_row:
+    # Notify via Telegram on job completion — but only if this is the first result report
+    if agent_row and job_row and not already_finished:
         hostname = agent_row["hostname"] or agent_id
         jtype = (job_row["type"] or "job").upper()
         # Extract package count from params (the agent serializes them in the job params)

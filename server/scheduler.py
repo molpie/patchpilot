@@ -188,6 +188,8 @@ def _try_acquire_scheduler_lock() -> bool:
     """Try to acquire an exclusive non-blocking file lock.
     Returns True if this process should register and run scheduled jobs."""
     global _scheduler_lock_fd
+    if _scheduler_lock_fd is not None:
+        return True
     try:
         data_dir = Path(os.environ.get("PATCHPILOT_DATA_DIR", "/opt/patchpilot/data"))
         data_dir.mkdir(parents=True, exist_ok=True)

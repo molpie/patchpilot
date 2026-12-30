@@ -361,6 +361,29 @@ def _rpm_kernel_reboot_required() -> bool:
     return newest_release != running_kernel
 
 
+def _parse_package_count(output: str, backend_name: str) -> int:
+    """Try to parse the number of packages upgraded from command output."""
+    if not output:
+        return 0
+    try:
+        if backend_name == "apt":
+            # "7 upgraded, 0 newly installed, 0 to remove and 0 not upgraded."
+            m = re.search(r"(\d+)\s+upgraded", output)
+            if m:
+                return int(m.group(1))
+        elif backend_name in {"dnf", "yum"}:
+            # "Upgraded: 7 Packages" or "7 packages upgraded."
+            m = re.search(r"(\d+)\s+packages?\s+upgraded", output, re.IGNORECASE)
+            if m:
+                return int(m.group(1))
+            m = re.search(r"Upgraded:\s+(\d+)", output, re.IGNORECASE)
+            if m:
+                return int(m.group(1))
+    except Exception:
+        pass
+    return 0
+
+
 def _extract_config_review_note(output: str, backend_name: str) -> str:
     lines = []
     for raw in output.splitlines():
@@ -565,11 +588,14 @@ def poll_jobs(server: str, agent_id: str, token: str) -> list:
     return resp or []
 
 
-def report_result(server: str, agent_id: str, token: str, job_id: int, status: str, output: str):
+def report_result(server: str, agent_id: str, token: str, job_id: int, status: str, output: str, package_count: int = 0):
+    data = {"status": status, "output": output}
+    if package_count > 0:
+        data["package_count"] = package_count
     _request(
         "POST",
         f"{server}/api/agents/{agent_id}/jobs/{job_id}/result",
-        data={"status": status, "output": output},
+        data=data,
         headers={"x-token": token},
     )
 
@@ -646,7 +672,7 @@ def _run_force_patch(backend: dict, pkg_list: list[str]) -> tuple[str, str]:
 
 def execute_job(job: dict) -> tuple:
     if "type" not in job or "id" not in job:
-        return "failed", f"Malformed job dict: missing 'type' or 'id' key"
+        return "failed", f"Malformed job dict: missing 'type' or 'id' key", 0
     jtype = job["type"]
     params = job.get("params", {})
     global _CURRENT_JOB_PARAMS
@@ -665,19 +691,21 @@ def execute_job(job: dict) -> tuple:
             cmd = backend.get("dist_upgrade_all") or backend["patch_all"]
         elif jtype == "force_patch":
             status, output = _run_force_patch(backend, pkg_list)
+            package_count = _parse_package_count(output, backend["name"])
             review_note = _extract_config_review_note(output, backend["name"])
             if review_note:
                 _set_config_review(True, review_note)
                 output += "\n\nCONFIG REVIEW REQUIRED:\n" + review_note + "\n\nReview the changed config files and acknowledge the warning in PatchPilot once everything looks good."
             elif status == "done":
                 _set_config_review(False)
-            return status, output
+            return status, output, package_count
         elif pkg_list:
             cmd = backend["patch_selected_prefix"] + pkg_list
         else:
             cmd = backend["patch_all"]
         try:
             status, output = _run_package_command(cmd, backend["env"], 600)
+            package_count = _parse_package_count(output, backend["name"])
             review_note = _extract_config_review_note(output, backend["name"])
             if review_note:
                 _set_config_review(True, review_note)
@@ -699,14 +727,15 @@ def execute_job(job: dict) -> tuple:
         except Exception as e:
             output = str(e)
             status = "failed"
-        return status, output
+            package_count = 0
+        return status, output, package_count
 
     elif jtype == "reboot":
         try:
             subprocess.Popen(["shutdown", "-r", "+1", "PatchPilot scheduled reboot"])
-            return "done", "Reboot scheduled in 1 minute"
+            return "done", "Reboot scheduled in 1 minute", 0
         except Exception as e:
-            return "failed", str(e)
+            return "failed", str(e), 0
 
     elif jtype == "refresh_updates":
         backend = _pkg_backend()
@@ -729,12 +758,12 @@ def execute_job(job: dict) -> tuple:
         except Exception as e:
             output = str(e)
             status = "failed"
-        return status, output
+        return status, output, 0
 
     elif jtype == "autoremove":
         backend = _pkg_backend()
         if not backend.get("autoremove"):
-            return "failed", f"Autoremove is not supported on {backend['name']}"
+            return "failed", f"Autoremove is not supported on {backend['name']}", 0
         try:
             result = subprocess.run(
                 backend["autoremove"],
@@ -751,22 +780,24 @@ def execute_job(job: dict) -> tuple:
         except Exception as e:
             output = str(e)
             status = "failed"
-        return status, output
+        return status, output, 0
 
     elif jtype == "update_agent":
         # Self-update: download new agent.py from server, verify SHA-256, replace self.
-        return _update_self(params)
+        status, output = _update_self(params)
+        return status, output, 0
 
     elif jtype == "deploy_ssl":
         # Download CA certificate from server and install it locally.
-        return _deploy_ssl_cert()
+        status, output = _deploy_ssl_cert()
+        return status, output, 0
 
     elif jtype == "ack_config_review":
         _set_config_review(False)
-        return "done", "Configuration review status acknowledged"
+        return "done", "Configuration review status acknowledged", 0
 
     else:
-        return "failed", f"Unknown job type: {jtype}"
+        return "failed", f"Unknown job type: {jtype}", 0
 
 
 def _deploy_ssl_cert() -> tuple:
@@ -1178,8 +1209,8 @@ def main():
             jobs = poll_jobs(server, agent_id, token)
             for job in jobs:
                 print(f"[agent] Executing job #{job['id']} type={job['type']}")
-                status, output = execute_job(job)
-                report_result(server, agent_id, token, job["id"], status, output)
+                status, output, package_count = execute_job(job)
+                report_result(server, agent_id, token, job["id"], status, output, package_count)
                 print(f"[agent] Job #{job['id']} finished: {status}")
 
                 # Refresh heartbeat after package metadata or upgrade jobs
